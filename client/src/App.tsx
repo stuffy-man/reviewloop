@@ -5,10 +5,11 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { Toaster } from "@/components/ui/toaster";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import { GitCommitHorizontal, ClipboardCheck } from "lucide-react";
+import { GitCommitHorizontal, ClipboardCheck, Settings as SettingsIcon } from "lucide-react";
 import CommitsView from "@/pages/CommitsView";
 import ReviewerView from "@/pages/ReviewerView";
 import CommitDetail from "@/pages/CommitDetail";
+import SettingsPage from "@/pages/Settings";
 import NotFound from "@/pages/not-found";
 
 function Logo() {
@@ -64,7 +65,8 @@ function NavTab({
 function Shell({ children }: { children: React.ReactNode }) {
   const [loc] = useLocation();
   const isReviewer = loc.startsWith("/review");
-  const isCommits = !isReviewer;
+  const isSettings = loc.startsWith("/settings");
+  const isCommits = !isReviewer && !isSettings;
   return (
     <div className="flex min-h-screen flex-col bg-background text-foreground">
       <header className="sticky top-0 z-30 flex items-center gap-6 border-b border-border bg-background/90 px-5 py-3 backdrop-blur">
@@ -86,6 +88,13 @@ function Shell({ children }: { children: React.ReactNode }) {
             label="Reviewer"
             testid="nav-reviewer"
           />
+          <NavTab
+            href="/settings"
+            active={isSettings}
+            icon={SettingsIcon}
+            label="Settings"
+            testid="nav-settings"
+          />
         </nav>
       </header>
       <main className="mx-auto w-full max-w-5xl flex-1 px-5 py-8">{children}</main>
@@ -98,6 +107,7 @@ function AppRouter() {
     <Switch>
       <Route path="/" component={CommitsView} />
       <Route path="/review" component={ReviewerView} />
+      <Route path="/settings" component={SettingsPage} />
       <Route path="/commits/:id" component={CommitDetail} />
       <Route path="/review/:id" component={CommitDetail} />
       <Route component={NotFound} />

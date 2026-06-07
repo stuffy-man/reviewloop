@@ -12,6 +12,9 @@ data.db-journal
 .env.*
 !.env.example
 
+# At-rest encryption key for settings secrets — never commit
+.secrets-key
+
 *.log
 .DS_Store
 .commitmsg

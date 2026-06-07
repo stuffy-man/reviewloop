@@ -1,15 +1,25 @@
 import type { Express } from "express";
 import type { Server } from "node:http";
 import { storage } from "./storage";
-import { analyzeCommit } from "./ai-reviewer";
+import { analyzeCommit, pingProvider } from "./ai-reviewer";
 import {
   fetchLatestCommit,
   createIssue,
   labelForCategory,
-  REPO,
-  BRANCH,
+  pingRepo,
 } from "./github";
-import { decideNextStepSchema } from "@shared/schema";
+import {
+  decideNextStepSchema,
+  settingsUpdateSchema,
+  testConnectionSchema,
+  SECRET_UNCHANGED,
+} from "@shared/schema";
+import {
+  getSettings,
+  saveSettings,
+  maskedView,
+} from "./settings-store";
+import { applyAutoPullSchedule } from "./auto-pull";
 
 // Run the AI analysis for a commit in the background and persist the result.
 async function runAnalysis(id: number) {
@@ -17,18 +27,21 @@ async function runAnalysis(id: number) {
     await storage.setStatus(id, "analyzing");
     const commit = await storage.getCommit(id);
     if (!commit) return;
-    const analysis = await analyzeCommit({
-      sha: commit.sha,
-      message: commit.message,
-      author: commit.author,
-      committedAt: commit.committedAt,
-      htmlUrl: commit.htmlUrl || "",
-      files: JSON.parse(commit.files || "[]"),
-      additions: commit.additions,
-      deletions: commit.deletions,
-      // Patch isn't persisted; analysis works from message + file list on re-runs.
-      patch: "",
-    });
+    const analysis = await analyzeCommit(
+      {
+        sha: commit.sha,
+        message: commit.message,
+        author: commit.author,
+        committedAt: commit.committedAt,
+        htmlUrl: commit.htmlUrl || "",
+        files: JSON.parse(commit.files || "[]"),
+        additions: commit.additions,
+        deletions: commit.deletions,
+        // Patch isn't persisted; analysis works from message + file list on re-runs.
+        patch: "",
+      },
+      getSettings(),
+    );
     await storage.applyAnalysis(id, analysis);
   } catch (err: any) {
     console.error("AI analysis failed for commit", id, err);
@@ -40,27 +53,89 @@ export async function registerRoutes(
   httpServer: Server,
   app: Express,
 ): Promise<Server> {
-  // Repo config (used by the frontend header).
+  // Repo config (used by the frontend header). Reads from the live settings
+  // store so changes from /settings show up without a restart.
   app.get("/api/config", (_req, res) => {
-    res.json({ repo: REPO, branch: BRANCH });
+    const s = getSettings();
+    res.json({ repo: s.forgeRepo, branch: s.forgeBranch });
+  });
+
+  // ── Settings ──────────────────────────────────────────────────────────────
+  // Settings returned to the frontend are always masked. Writes encrypt
+  // secrets at rest. The sentinel SECRET_UNCHANGED keeps the existing secret.
+  app.get("/api/settings", (_req, res) => {
+    res.json(maskedView(getSettings()));
+  });
+
+  app.put("/api/settings", (req, res) => {
+    const parsed = settingsUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        message: parsed.error.errors[0]?.message || "Invalid settings payload.",
+      });
+    }
+    try {
+      const next = saveSettings(parsed.data);
+      // Side-effects: if autoPull settings changed, (re)schedule the cron.
+      applyAutoPullSchedule(next, () => runPullLatest().catch((e) => console.error("auto-pull failed", e)));
+      res.json(maskedView(next));
+    } catch (err: any) {
+      console.error("settings save failed", err);
+      res.status(400).json({ message: err?.message || "Failed to save settings." });
+    }
+  });
+
+  // Test the LLM provider with the supplied (unsaved) credentials. Secrets may
+  // be the SECRET_UNCHANGED sentinel — in which case we substitute the saved one.
+  app.post("/api/settings/test-connection", async (req, res) => {
+    const parsed = testConnectionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        ok: false,
+        message: parsed.error.errors[0]?.message || "Invalid test payload.",
+      });
+    }
+    const saved = getSettings();
+    const candidate = {
+      ...parsed.data,
+      llmApiKey:
+        parsed.data.llmApiKey === SECRET_UNCHANGED
+          ? saved.llmApiKey
+          : parsed.data.llmApiKey,
+      llmBaseUrl: parsed.data.llmBaseUrl || "",
+    };
+    const result = await pingProvider(candidate);
+    res.json(result);
+  });
+
+  // Test that the configured GitHub repo is reachable with the active token.
+  app.post("/api/settings/test-github", async (_req, res) => {
+    const result = await pingRepo();
+    res.json(result);
   });
 
   // ── Commit side ──────────────────────────────────────────────────────────
+  // Shared pull-latest implementation, used by both the HTTP route and the
+  // auto-pull cron job. Returns the persisted commit row + whether it was new.
+  async function runPullLatest(): Promise<{ commit: any; isNew: boolean }> {
+    const latest = await fetchLatestCommit();
+    const existing = await storage.findCommitBySha(latest.sha);
+    if (existing) {
+      const full = await storage.getCommit(existing.id);
+      return { commit: full, isNew: false };
+    }
+    const created = await storage.createCommit(latest);
+    runAnalysisWithPatch(created.id, latest);
+    const full = await storage.getCommit(created.id);
+    return { commit: full, isNew: true };
+  }
+
   // Pull the latest commit from GitHub. If it's new, persist it and kick off
   // AI analysis. Returns the (possibly already-known) commit row.
   app.post("/api/commits/pull-latest", async (_req, res) => {
     try {
-      const latest = await fetchLatestCommit();
-      const existing = await storage.findCommitBySha(latest.sha);
-      if (existing) {
-        const full = await storage.getCommit(existing.id);
-        return res.json({ commit: full, isNew: false });
-      }
-      const created = await storage.createCommit(latest);
-      // Analyze immediately using the freshly fetched patch.
-      runAnalysisWithPatch(created.id, latest);
-      const full = await storage.getCommit(created.id);
-      res.status(201).json({ commit: full, isNew: true });
+      const result = await runPullLatest();
+      res.status(result.isNew ? 201 : 200).json(result);
     } catch (err: any) {
       console.error("pull-latest failed", err);
       res.status(400).json({ message: err?.message || "Failed to pull latest commit." });
@@ -71,13 +146,16 @@ export async function registerRoutes(
   async function runAnalysisWithPatch(id: number, fetched: any) {
     try {
       await storage.setStatus(id, "analyzing");
-      const analysis = await analyzeCommit(fetched);
+      const analysis = await analyzeCommit(fetched, getSettings());
       await storage.applyAnalysis(id, analysis);
     } catch (err: any) {
       console.error("AI analysis failed for commit", id, err);
       await storage.setError(id, err?.message || "AI analysis failed.");
     }
   }
+
+  // Apply the initial auto-pull schedule on boot (idempotent).
+  applyAutoPullSchedule(getSettings(), () => runPullLatest().catch((e) => console.error("auto-pull failed", e)));
 
   // List all pulled commits (newest first) with their next steps.
   app.get("/api/commits", async (_req, res) => {

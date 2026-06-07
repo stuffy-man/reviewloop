@@ -1,38 +1,17 @@
 import OpenAI from "openai";
 import Anthropic from "@anthropic-ai/sdk";
 import type { FetchedCommit } from "./github";
+import type { LlmProvider, Settings } from "@shared/schema";
+import { DEFAULT_SYSTEM_PROMPT } from "@shared/schema";
 
 // ── Model-agnostic AI analyzer ───────────────────────────────────────────────
-// The analysis engine is not tied to any one provider. Set REVIEW_MODEL to any
-// supported model name and the correct client/API is chosen automatically:
-//   - Anthropic models (claude_*)  → Messages API
-//   - everything else (gpt_*, etc) → OpenAI Responses API
-// Both clients read their credentials from the environment (injected at server
-// start). Default is a Claude model; override freely via REVIEW_MODEL.
-const MODEL = process.env.REVIEW_MODEL || "claude_sonnet_4_6";
-
-function isAnthropicModel(model: string): boolean {
-  return /^claude/i.test(model);
-}
-
-const SYSTEM = `You are a senior staff engineer and technical lead for "Forge", a multi-company AI holding console (React + TypeScript + Tailwind, role/workspace based product).
-
-You are given a single GIT COMMIT from the Forge repository: its message, the list of changed files, and a (possibly truncated) diff. Your job is to understand what just shipped and propose the most valuable NEXT STEPS — framed as ready-to-file GitHub issues a human can approve, edit, or reject.
-
-Produce:
-1. A concise ASSESSMENT (2-4 sentences): what this commit accomplished and where it leaves the project. Be specific and grounded in the actual changes — no fluff.
-2. A HEALTH read: one of "on-track" (good momentum, clear direction), "needs-attention" (works but has gaps/debt to address soon), or "at-risk" (something here could cause real problems).
-3. A SCORE 0-100 for the quality and completeness of what shipped in this commit.
-4. A list of 3-6 concrete NEXT STEPS. Each must be a discrete, actionable piece of work that follows naturally from this commit — something the project should do next. Each is phrased as a fileable GitHub issue.
-
-Each next step has:
-- category: one of feature, fix, refactor, test, docs, chore, risk
-- priority: high, medium, or low
-- title: a short imperative issue title (e.g. "Add empty-state for the next-steps list")
-- body: a clear issue body in markdown — context, what to do, and acceptance criteria. 3-8 lines.
-- rationale: 1-2 sentences on why this is the right next step given the commit
-
-Be honest and high-signal. Propose work that genuinely moves Forge forward, not busywork. Ground every suggestion in what the commit actually changed.`;
+// Anthropic models go through the Messages API; every other provider goes
+// through OpenAI-compatible `chat.completions` (works for OpenAI, Perplexity
+// Sonar, Groq, Together, local Ollama, etc — anything that speaks the
+// OpenAI chat schema). The base URL and model name are settings, not env.
+//
+// Inputs come from the settings store; nothing here reads process.env so the
+// user can hot-swap providers from the UI without restarting.
 
 interface RawNextStep {
   category?: string;
@@ -60,6 +39,24 @@ export interface AiAnalysisResult {
     body: string;
     rationale: string;
   }[];
+}
+
+// Provider-specific defaults for base URLs and "ping" models. The ping model
+// is the one used for the lightweight "Test connection" call when the user
+// hasn't entered one yet.
+const PROVIDER_BASE_URLS: Record<LlmProvider, string> = {
+  anthropic: "", // SDK handles it
+  openai: "https://api.openai.com/v1",
+  perplexity: "https://api.perplexity.ai",
+  custom_openai: "", // must be supplied
+};
+
+export function baseUrlFor(
+  provider: LlmProvider,
+  override: string | undefined,
+): string {
+  if (override && override.trim()) return override.trim();
+  return PROVIDER_BASE_URLS[provider];
 }
 
 function buildInput(c: FetchedCommit): string {
@@ -127,53 +124,110 @@ function extractJson(text: string): RawAnalysis {
 }
 
 // ── Provider calls ───────────────────────────────────────────────────────────
-async function callOpenAI(model: string, input: string): Promise<string> {
-  const client = new OpenAI();
-  const response = await client.responses.create({
-    model,
-    input: [
-      { role: "system", content: SYSTEM },
-      { role: "user", content: input },
-    ],
-  });
-  const outputText =
-    (response as any).output_text ??
-    (() => {
-      const out = (response as any).output;
-      if (Array.isArray(out)) {
-        return out
-          .flatMap((item: any) => item?.content ?? [])
-          .map((c: any) => c?.text ?? "")
-          .join("");
-      }
-      return "";
-    })();
-  return outputText || "";
+// Each returns the raw assistant text; the caller extracts JSON.
+
+interface CallParams {
+  provider: LlmProvider;
+  model: string;
+  apiKey: string;
+  baseUrl: string;
+  systemPrompt: string;
+  userInput: string;
+  maxTokens?: number;
 }
 
-async function callAnthropic(model: string, input: string): Promise<string> {
-  const client = new Anthropic();
+async function callAnthropic(p: CallParams): Promise<string> {
+  if (!p.apiKey) throw new Error("Anthropic API key is not configured. Add it in Settings.");
+  const client = new Anthropic({ apiKey: p.apiKey });
   const message = await client.messages.create({
-    model,
-    max_tokens: 3072,
-    system: SYSTEM,
-    messages: [{ role: "user", content: input }],
+    model: p.model,
+    max_tokens: p.maxTokens ?? 3072,
+    system: p.systemPrompt,
+    messages: [{ role: "user", content: p.userInput }],
   });
   return (message.content || [])
     .map((block: any) => (block?.type === "text" ? block.text : ""))
     .join("");
 }
 
-export async function analyzeCommit(c: FetchedCommit): Promise<AiAnalysisResult> {
-  const input = buildInput(c);
-  const outputText = isAnthropicModel(MODEL)
-    ? await callAnthropic(MODEL, input)
-    : await callOpenAI(MODEL, input);
+async function callOpenAICompat(p: CallParams): Promise<string> {
+  if (!p.apiKey) throw new Error(`${p.provider} API key is not configured. Add it in Settings.`);
+  const baseURL = baseUrlFor(p.provider, p.baseUrl);
+  if (!baseURL) {
+    throw new Error(
+      "Base URL is required for the 'custom_openai' provider. Set it in Settings.",
+    );
+  }
+  const client = new OpenAI({ apiKey: p.apiKey, baseURL });
+  // Most OpenAI-compatible providers respect response_format json_object; if a
+  // particular one doesn't, extractJson() still strips fences as a fallback.
+  // We don't pass response_format for custom_openai (unknown capabilities) or
+  // perplexity (their JSON modes are schema-based, not json_object).
+  const useJsonObject = p.provider === "openai";
+  const completion = await client.chat.completions.create({
+    model: p.model,
+    max_tokens: p.maxTokens ?? 3072,
+    messages: [
+      { role: "system", content: p.systemPrompt },
+      { role: "user", content: p.userInput },
+    ],
+    ...(useJsonObject ? { response_format: { type: "json_object" } } : {}),
+  });
+  return completion.choices?.[0]?.message?.content || "";
+}
 
-  if (!outputText || !outputText.trim()) {
+function callForProvider(p: CallParams): Promise<string> {
+  if (p.provider === "anthropic") return callAnthropic(p);
+  return callOpenAICompat(p);
+}
+
+export async function analyzeCommit(
+  c: FetchedCommit,
+  settings: Settings,
+): Promise<AiAnalysisResult> {
+  const input = buildInput(c);
+  const text = await callForProvider({
+    provider: settings.llmProvider,
+    model: settings.llmModel,
+    apiKey: settings.llmApiKey,
+    baseUrl: settings.llmBaseUrl,
+    systemPrompt: settings.systemPrompt || DEFAULT_SYSTEM_PROMPT,
+    userInput: input,
+  });
+  if (!text || !text.trim()) {
     throw new Error("AI returned an empty response.");
   }
-
-  const raw = extractJson(outputText);
+  const raw = extractJson(text);
   return coerce(raw);
+}
+
+// Lightweight ping used by the "Test connection" button. Sends a 1-token-ish
+// prompt; returns the assistant text (often "ok") and never throws on empty.
+export async function pingProvider(
+  candidate: Pick<Settings, "llmProvider" | "llmApiKey" | "llmBaseUrl" | "llmModel">,
+): Promise<{ ok: boolean; message: string; latencyMs: number }> {
+  const started = Date.now();
+  try {
+    const text = await callForProvider({
+      provider: candidate.llmProvider,
+      model: candidate.llmModel,
+      apiKey: candidate.llmApiKey,
+      baseUrl: candidate.llmBaseUrl,
+      systemPrompt: "Reply with the single word 'ok'.",
+      userInput: "ping",
+      maxTokens: 16,
+    });
+    const latencyMs = Date.now() - started;
+    return {
+      ok: true,
+      message: text?.trim().slice(0, 200) || "(empty response)",
+      latencyMs,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      message: err?.message || String(err),
+      latencyMs: Date.now() - started,
+    };
+  }
 }

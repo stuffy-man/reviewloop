@@ -17,21 +17,29 @@ commit  →  AI analysis  →  next-step proposals  →  human review  →  GitH
 - **Frontend:** React + TypeScript + Vite + Tailwind CSS + shadcn/ui (hash routing via wouter)
 - **Backend:** Express + TypeScript
 - **Storage:** SQLite via better-sqlite3 + Drizzle ORM
-- **GitHub:** the `gh` CLI (authenticated via environment), spawned for commit fetch + issue creation
-- **AI:** model-agnostic analyzer — Anthropic Messages API for `claude_*` models, OpenAI Responses API otherwise
+- **GitHub:** the `gh` CLI (authenticated via environment **or** a per-settings `GH_TOKEN`), spawned for commit fetch + issue creation
+- **AI:** model-agnostic analyzer with provider switchable from the Settings UI:
+  - Anthropic → Messages API
+  - OpenAI / Perplexity Sonar / any OpenAI-compatible endpoint → chat-completions
+- **Settings store:** single-row SQLite table; API keys and tokens are encrypted at rest with AES-256-GCM
 
 ## Project layout
 
 ```
-client/            React frontend (Commits view + Reviewer view)
+client/            React frontend (Commits + Reviewer + Settings views)
   src/lib/queryClient.ts   API base — see "Port binding" below
+  src/pages/Settings.tsx   Settings UI: provider, key, model, repo, prompt, cron
 server/
   index.ts         Express bootstrap (reads PORT, default 5000)
   routes.ts        REST API
-  github.ts        gh CLI wrapper: fetch latest commit, create issue
-  ai-reviewer.ts   LLM analysis (assessment, health, score, next steps)
-  storage.ts       Drizzle/SQLite persistence
-shared/schema.ts   Drizzle tables + Zod schemas (single source of truth)
+  github.ts        gh CLI wrapper (settings-aware: repo / branch / token)
+  ai-reviewer.ts   LLM analysis; Anthropic + OpenAI-compatible providers
+  storage.ts       Drizzle/SQLite persistence for commits + next_steps
+  settings-store.ts  Settings load/save with encrypt-on-write / decrypt-on-read
+  crypto.ts        AES-256-GCM helpers; key loaded from SECRETS_KEY or .secrets-key
+  auto-pull.ts     Hot-reloadable node-cron job for scheduled pulls
+  db.ts            Shared better-sqlite3 + Drizzle handle
+shared/schema.ts   Drizzle tables (commits, next_steps, settings) + Zod schemas
 script/build.ts    Build (Vite client + esbuild server → dist/index.cjs)
 ```
 
@@ -41,19 +49,32 @@ script/build.ts    Build (Vite client + esbuild server → dist/index.cjs)
 - The `gh` CLI, authenticated for the target repo (push + issues scope)
 - LLM API credentials available in the environment (Anthropic and/or OpenAI)
 
-## Environment variables
+## Configuration
 
-| Variable        | Default              | Purpose                                                        |
-| --------------- | -------------------- | -------------------------------------------------------------- |
-| `PORT`          | `5000`               | Port the Express server listens on                             |
-| `FORGE_REPO`    | `stuffy-man/forge`   | `owner/repo` to pull commits from and file issues against      |
-| `FORGE_BRANCH`  | `master`             | Branch to pull the latest commit from                          |
-| `REVIEW_MODEL`  | `claude_sonnet_4_6`  | Analysis model. `claude_*` → Anthropic; anything else → OpenAI |
-| `NODE_ENV`      | —                    | `development` (tsx dev server) or `production` (built bundle)  |
+All runtime configuration — LLM provider, API key, model, GitHub repo/branch/token,
+reviewer system prompt, and the auto-pull cron — lives in the SQLite settings table
+and is edited from the **Settings** page in the UI. Environment variables are kept
+as fallback defaults so a freshly-cloned deployment still boots:
 
-GitHub auth is read by the `gh` CLI from its own environment (e.g.
-`GH_ENTERPRISE_TOKEN` / `GH_HOST`). LLM clients read their credentials from the
-environment as well — no keys are hardcoded.
+| Variable             | Default              | Used as fallback for                              |
+| -------------------- | -------------------- | ------------------------------------------------- |
+| `PORT`               | `5000`               | Express listen port (not a setting)               |
+| `SECRETS_KEY`        | auto-generated       | 32-byte hex key for AES-256-GCM secret encryption |
+| `FORGE_REPO`         | `stuffy-man/forge`   | Initial `forgeRepo` setting                       |
+| `FORGE_BRANCH`       | `master`             | Initial `forgeBranch` setting                     |
+| `REVIEW_MODEL`       | `claude-sonnet-4-5`  | Initial `llmModel` (and infers provider)          |
+| `ANTHROPIC_API_KEY`  | —                    | Initial `llmApiKey` if `REVIEW_MODEL` is Claude   |
+| `OPENAI_API_KEY`     | —                    | Initial `llmApiKey` if `REVIEW_MODEL` is not Claude |
+| `GH_TOKEN`           | —                    | Initial `githubToken`                             |
+| `NODE_ENV`           | —                    | `development` (tsx dev) / `production` (built bundle) |
+
+If `SECRETS_KEY` is not set, the server writes a fresh one to `.secrets-key`
+(gitignored, mode `0600`) on first boot. Persist that file across deploys to keep
+encrypted secrets readable.
+
+GitHub auth: if `githubToken` is set in Settings, it is injected as `GH_TOKEN`
+for every `gh` subprocess call. Otherwise the CLI falls back to ambient auth
+(`gh auth login` state, `GH_ENTERPRISE_TOKEN` / `GH_HOST`, etc.).
 
 ## Run locally
 
@@ -77,15 +98,19 @@ npm start           # NODE_ENV=production node dist/index.cjs
 
 ## API surface
 
-| Method + path                        | Purpose                                              |
-| ------------------------------------ | ---------------------------------------------------- |
-| `GET  /api/config`                   | Returns the configured `{ repo, branch }`            |
-| `GET  /api/commits`                  | List analyzed commits (newest first)                 |
-| `POST /api/commits/pull-latest`      | Fetch the latest commit and queue AI analysis        |
-| `GET  /api/commits/:id`              | Single commit with assessment, health, score, steps  |
-| `POST /api/commits/:id/reanalyze`    | Re-run AI analysis for a commit                      |
-| `PATCH /api/next-steps/:id`          | Decide a next step: `approved` / `edited` / `rejected` |
-| `POST /api/next-steps/:id/create-issue` | File an approved/edited next step as a GitHub issue |
+| Method + path                              | Purpose                                                  |
+| ------------------------------------------ | -------------------------------------------------------- |
+| `GET  /api/config`                         | Returns the live `{ repo, branch }` from settings        |
+| `GET  /api/settings`                       | Current settings (secrets masked)                        |
+| `PUT  /api/settings`                       | Update settings; secrets may use the `__unchanged__` sentinel to keep their stored value |
+| `POST /api/settings/test-connection`       | Lightweight LLM ping with the supplied (unsaved) creds   |
+| `POST /api/settings/test-github`           | Check that the configured repo is reachable              |
+| `GET  /api/commits`                        | List analyzed commits (newest first)                     |
+| `POST /api/commits/pull-latest`            | Fetch the latest commit and queue AI analysis            |
+| `GET  /api/commits/:id`                    | Single commit with assessment, health, score, steps      |
+| `POST /api/commits/:id/reanalyze`          | Re-run AI analysis for a commit                          |
+| `PATCH /api/next-steps/:id`                | Decide a next step: `approved` / `edited` / `rejected`   |
+| `POST /api/next-steps/:id/create-issue`    | File an approved/edited next step as a GitHub issue      |
 
 A next step must be `approved` or `edited` before an issue can be created;
 `pending` / `rejected` steps are rejected by the create-issue route. Created

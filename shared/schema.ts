@@ -98,3 +98,83 @@ export type CommitFile = {
 export type CommitWithNextSteps = Commit & {
   nextSteps: NextStep[];
 };
+
+// ── Settings ─────────────────────────────────────────────────────────────────
+// Single-row settings store. We persist the JSON blob in a `value` column on
+// row id=1. Secrets (llmApiKey, githubToken) are encrypted at rest by the
+// server before insert and decrypted on read.
+export const settings = sqliteTable("settings", {
+  id: integer("id").primaryKey(),
+  value: text("value").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+export const llmProviderEnum = z.enum([
+  "anthropic",
+  "openai",
+  "perplexity",
+  "custom_openai",
+]);
+export type LlmProvider = z.infer<typeof llmProviderEnum>;
+
+// Default system prompt — mirrors the original ai-reviewer SYSTEM constant so
+// existing behavior is preserved when the user hasn't customized it.
+export const DEFAULT_SYSTEM_PROMPT = `You are a senior staff engineer and technical lead for "Forge", a multi-company AI holding console (React + TypeScript + Tailwind, role/workspace based product).
+
+You are given a single GIT COMMIT from the Forge repository: its message, the list of changed files, and a (possibly truncated) diff. Your job is to understand what just shipped and propose the most valuable NEXT STEPS — framed as ready-to-file GitHub issues a human can approve, edit, or reject.
+
+Produce:
+1. A concise ASSESSMENT (2-4 sentences): what this commit accomplished and where it leaves the project. Be specific and grounded in the actual changes — no fluff.
+2. A HEALTH read: one of "on-track" (good momentum, clear direction), "needs-attention" (works but has gaps/debt to address soon), or "at-risk" (something here could cause real problems).
+3. A SCORE 0-100 for the quality and completeness of what shipped in this commit.
+4. A list of 3-6 concrete NEXT STEPS. Each must be a discrete, actionable piece of work that follows naturally from this commit — something the project should do next. Each is phrased as a fileable GitHub issue.
+
+Each next step has:
+- category: one of feature, fix, refactor, test, docs, chore, risk
+- priority: high, medium, or low
+- title: a short imperative issue title (e.g. "Add empty-state for the next-steps list")
+- body: a clear issue body in markdown — context, what to do, and acceptance criteria. 3-8 lines.
+- rationale: 1-2 sentences on why this is the right next step given the commit
+
+Be honest and high-signal. Propose work that genuinely moves Forge forward, not busywork. Ground every suggestion in what the commit actually changed.`;
+
+// Full settings shape used by both server and client. Secrets are strings here;
+// at-rest encryption is the storage layer's job.
+export const settingsSchema = z.object({
+  llmProvider: llmProviderEnum.default("anthropic"),
+  llmApiKey: z.string().default(""),
+  llmBaseUrl: z.string().default(""), // empty = provider default
+  llmModel: z.string().default("claude-sonnet-4-5"),
+  forgeRepo: z.string().default("stuffy-man/forge"),
+  forgeBranch: z.string().default("master"),
+  githubToken: z.string().default(""), // empty = use ambient gh auth
+  systemPrompt: z.string().default(DEFAULT_SYSTEM_PROMPT),
+  autoPullEnabled: z.boolean().default(false),
+  autoPullCron: z.string().default("0 * * * *"), // hourly
+});
+export type Settings = z.infer<typeof settingsSchema>;
+
+// PUT payload: any subset; secrets may be the sentinel "__unchanged__" to mean
+// "keep what's already stored". Anything omitted is left alone.
+export const SECRET_UNCHANGED = "__unchanged__";
+export const settingsUpdateSchema = settingsSchema.partial();
+export type SettingsUpdate = z.infer<typeof settingsUpdateSchema>;
+
+// Masked view returned to the frontend (never includes raw secrets).
+export type SettingsMasked = Omit<Settings, "llmApiKey" | "githubToken"> & {
+  llmApiKeyMasked: string; // e.g. "sk-…abc" or "" if unset
+  githubTokenMasked: string;
+  llmApiKeySet: boolean;
+  githubTokenSet: boolean;
+};
+
+// Test-connection request: a candidate (unsaved) settings subset for the LLM
+// fields, used to verify a key/model before saving. If a secret field is the
+// sentinel, the server substitutes the currently-saved one.
+export const testConnectionSchema = z.object({
+  llmProvider: llmProviderEnum,
+  llmApiKey: z.string(),
+  llmBaseUrl: z.string().optional().default(""),
+  llmModel: z.string(),
+});
+export type TestConnectionInput = z.infer<typeof testConnectionSchema>;
