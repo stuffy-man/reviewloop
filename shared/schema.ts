@@ -2,7 +2,7 @@ import { sqliteTable, text, integer } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
 // ── Commits ────────────────────────────────────────────────────────────────
-// A GitHub commit pulled from the tracked repo (stuffy-man/forge). The AI
+// A GitHub commit pulled from the tracked repo. The AI
 // analyzes the commit message + changed files and proposes next steps.
 //
 // Lifecycle (status):
@@ -15,7 +15,7 @@ export const commits = sqliteTable("commits", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   // GitHub commit SHA (unique per repo).
   sha: text("sha").notNull().unique(),
-  repo: text("repo").notNull().default("stuffy-man/forge"),
+  repo: text("repo").notNull().default("owner/repo"),
   branch: text("branch").notNull().default("master"),
   message: text("message").notNull(),
   author: text("author").notNull().default("Stuffy"),
@@ -145,7 +145,7 @@ export const settingsSchema = z.object({
   llmApiKey: z.string().default(""),
   llmBaseUrl: z.string().default(""), // empty = provider default
   llmModel: z.string().default("claude-sonnet-4-5"),
-  forgeRepo: z.string().default("stuffy-man/forge"),
+  forgeRepo: z.string().default("owner/repo"),
   forgeBranch: z.string().default("master"),
   githubToken: z.string().default(""), // empty = use ambient gh auth
   systemPrompt: z.string().default(DEFAULT_SYSTEM_PROMPT),

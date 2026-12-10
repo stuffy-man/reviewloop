@@ -1,144 +1,104 @@
-# ReviewLoop — Forge Commit Loop
+# ReviewLoop
 
-AI-assisted commit review for the [Forge](https://github.com/stuffy-man/forge) repository.
+Human-in-the-loop AI commit review tool for any GitHub repository.
 
-ReviewLoop pulls the latest commit from a GitHub repo, runs it through an LLM
-that plays "senior staff engineer," and proposes concrete **next steps** framed
-as ready-to-file GitHub issues. A human reviews each suggestion (approve / edit /
-reject) and, with one click, files the approved ones as real GitHub issues on the
-target repo.
+ReviewLoop pulls the latest commit from a configured GitHub repository, analyzes the diff through a model-agnostic LLM reviewer, and drafts concrete **next steps** formatted as ready-to-file GitHub issues. A human reviews each proposal (approve, edit, or reject) in the web UI and files approved items as real GitHub issues in one click.
 
-```
-commit  →  AI analysis  →  next-step proposals  →  human review  →  GitHub issues
+```text
+commit -> LLM diff analysis -> next-step proposals -> human review -> GitHub issues
 ```
 
 ## Stack
 
-- **Frontend:** React + TypeScript + Vite + Tailwind CSS + shadcn/ui (hash routing via wouter)
-- **Backend:** Express + TypeScript
-- **Storage:** SQLite via better-sqlite3 + Drizzle ORM
-- **GitHub:** the `gh` CLI (authenticated via environment **or** a per-settings `GH_TOKEN`), spawned for commit fetch + issue creation
-- **AI:** model-agnostic analyzer with provider switchable from the Settings UI:
-  - Anthropic → Messages API
-  - OpenAI / Perplexity Sonar / any OpenAI-compatible endpoint → chat-completions
-- **Settings store:** single-row SQLite table; API keys and tokens are encrypted at rest with AES-256-GCM
+- **Frontend:** React, TypeScript, Vite, Tailwind CSS, shadcn/ui (wouter routing)
+- **Backend:** Express, TypeScript
+- **Storage:** SQLite (`better-sqlite3` + Drizzle ORM)
+- **GitHub integration:** `gh` CLI (ambient auth or per-settings `GH_TOKEN`) for commit pulls and issue creation
+- **LLM layer:** model-agnostic analyzer switchable at runtime from Settings:
+  - Anthropic (Messages API)
+  - OpenAI, Perplexity Sonar, Groq, Ollama, or any OpenAI-compatible chat-completions endpoint
+- **Secrets at rest:** API keys and GitHub tokens stored encrypted in SQLite using `AES-256-GCM`
+- **Scheduling:** hot-reloadable `node-cron` auto-pull job
 
-## Project layout
+## Project Layout
 
-```
-client/            React frontend (Commits + Reviewer + Settings views)
-  src/lib/queryClient.ts   API base — see "Port binding" below
-  src/pages/Settings.tsx   Settings UI: provider, key, model, repo, prompt, cron
+```text
+client/                    React frontend (Commits, Reviewer, Settings views)
+  src/lib/queryClient.ts   API client (supports optional VITE_API_BASE)
+  src/pages/Settings.tsx   Runtime config: provider, key, model, repo, prompt, cron
 server/
-  index.ts         Express bootstrap (reads PORT, default 5000)
-  routes.ts        REST API
-  github.ts        gh CLI wrapper (settings-aware: repo / branch / token)
-  ai-reviewer.ts   LLM analysis; Anthropic + OpenAI-compatible providers
-  storage.ts       Drizzle/SQLite persistence for commits + next_steps
-  settings-store.ts  Settings load/save with encrypt-on-write / decrypt-on-read
-  crypto.ts        AES-256-GCM helpers; key loaded from SECRETS_KEY or .secrets-key
-  auto-pull.ts     Hot-reloadable node-cron job for scheduled pulls
-  db.ts            Shared better-sqlite3 + Drizzle handle
-shared/schema.ts   Drizzle tables (commits, next_steps, settings) + Zod schemas
-script/build.ts    Build (Vite client + esbuild server → dist/index.cjs)
+  index.ts                 Express bootstrap (PORT, default 5000)
+  routes.ts                REST API endpoints
+  github.ts                gh CLI wrapper (repo / branch / token from settings)
+  ai-reviewer.ts           LLM diff analyzer (Anthropic + OpenAI-compatible providers)
+  storage.ts               Drizzle/SQLite persistence for commits and next_steps
+  settings-store.ts        Encrypt-on-write / decrypt-on-read settings store
+  crypto.ts                AES-256-GCM helpers (SECRETS_KEY or local .secrets-key)
+  auto-pull.ts             Hot-reloadable node-cron scheduler
+  db.ts                    SQLite + Drizzle handle
+shared/schema.ts           Drizzle tables (commits, next_steps, settings) + Zod schemas
+script/build.ts            Production build (Vite client + esbuild server -> dist/index.cjs)
 ```
 
 ## Prerequisites
 
 - Node.js 20+
-- The `gh` CLI, authenticated for the target repo (push + issues scope)
-- LLM API credentials available in the environment (Anthropic and/or OpenAI)
+- `gh` CLI authenticated for the target repository (or a `GH_TOKEN` entered in Settings)
+- An LLM API key (Anthropic, OpenAI, or any OpenAI-compatible provider)
 
 ## Configuration
 
-All runtime configuration — LLM provider, API key, model, GitHub repo/branch/token,
-reviewer system prompt, and the auto-pull cron — lives in the SQLite settings table
-and is edited from the **Settings** page in the UI. Environment variables are kept
-as fallback defaults so a freshly-cloned deployment still boots:
+All runtime settings (LLM provider, API key, model, target repo/branch, GitHub token, system prompt, and auto-pull cron) live in the SQLite `settings` table and can be edited from the **Settings** page without restarting the server. Environment variables act as initial defaults:
 
-| Variable             | Default              | Used as fallback for                              |
-| -------------------- | -------------------- | ------------------------------------------------- |
-| `PORT`               | `5000`               | Express listen port (not a setting)               |
-| `SECRETS_KEY`        | auto-generated       | 32-byte hex key for AES-256-GCM secret encryption |
-| `FORGE_REPO`         | `stuffy-man/forge`   | Initial `forgeRepo` setting                       |
-| `FORGE_BRANCH`       | `master`             | Initial `forgeBranch` setting                     |
-| `REVIEW_MODEL`       | `claude-sonnet-4-5`  | Initial `llmModel` (and infers provider)          |
-| `ANTHROPIC_API_KEY`  | —                    | Initial `llmApiKey` if `REVIEW_MODEL` is Claude   |
-| `OPENAI_API_KEY`     | —                    | Initial `llmApiKey` if `REVIEW_MODEL` is not Claude |
-| `GH_TOKEN`           | —                    | Initial `githubToken`                             |
-| `NODE_ENV`           | —                    | `development` (tsx dev) / `production` (built bundle) |
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PORT` | `5000` | Express HTTP port |
+| `SECRETS_KEY` | auto-generated | 32-byte hex key for AES-256-GCM secret encryption |
+| `FORGE_REPO` | `owner/repo` | Initial target GitHub repository (`owner/name`) |
+| `FORGE_BRANCH` | `master` | Initial target branch |
+| `REVIEW_MODEL` | `claude-sonnet-4-5` | Initial LLM model (infers provider) |
+| `ANTHROPIC_API_KEY` | — | Initial key when using Anthropic |
+| `OPENAI_API_KEY` | — | Initial key when using OpenAI-compatible endpoints |
+| `GH_TOKEN` | — | Optional GitHub token override for `gh` calls |
+| `VITE_API_BASE` | `""` | Optional frontend API prefix when behind a reverse proxy |
 
-If `SECRETS_KEY` is not set, the server writes a fresh one to `.secrets-key`
-(gitignored, mode `0600`) on first boot. Persist that file across deploys to keep
-encrypted secrets readable.
+If `SECRETS_KEY` is omitted, the server generates `.secrets-key` (gitignored, mode `0600`) on first start.
 
-GitHub auth: if `githubToken` is set in Settings, it is injected as `GH_TOKEN`
-for every `gh` subprocess call. Otherwise the CLI falls back to ambient auth
-(`gh auth login` state, `GH_ENTERPRISE_TOKEN` / `GH_HOST`, etc.).
-
-## Run locally
+## Run Locally
 
 ```bash
 npm install
-npm run db:push     # create / migrate the SQLite schema (first run only)
-npm run dev         # NODE_ENV=development, tsx server on PORT (default 5000)
+npm run db:push     # initialize SQLite schema (first run only)
+npm run dev         # starts Express + Vite dev server on PORT 5000
 ```
 
-Open `http://localhost:5000`. Click **Pull latest commit** to fetch the newest
-commit from `FORGE_REPO@FORGE_BRANCH` and trigger AI analysis. Switch to the
-**Reviewer** view to approve/edit/reject the proposed next steps, then file the
-approved ones as GitHub issues.
+Open `http://localhost:5000`, configure your target repo and LLM credentials under **Settings**, click **Pull latest commit**, and review the proposed next steps before filing them as GitHub issues.
 
-## Build & run (production)
+## Production Build
 
 ```bash
-npm run build       # Vite client → dist/public ; esbuild server → dist/index.cjs
+npm run build       # Vite client -> dist/public ; esbuild server -> dist/index.cjs
 npm start           # NODE_ENV=production node dist/index.cjs
 ```
 
-## API surface
+## API Surface
 
-| Method + path                              | Purpose                                                  |
-| ------------------------------------------ | -------------------------------------------------------- |
-| `GET  /api/config`                         | Returns the live `{ repo, branch }` from settings        |
-| `GET  /api/settings`                       | Current settings (secrets masked)                        |
-| `PUT  /api/settings`                       | Update settings; secrets may use the `__unchanged__` sentinel to keep their stored value |
-| `POST /api/settings/test-connection`       | Lightweight LLM ping with the supplied (unsaved) creds   |
-| `POST /api/settings/test-github`           | Check that the configured repo is reachable              |
-| `GET  /api/commits`                        | List analyzed commits (newest first)                     |
-| `POST /api/commits/pull-latest`            | Fetch the latest commit and queue AI analysis            |
-| `GET  /api/commits/:id`                    | Single commit with assessment, health, score, steps      |
-| `POST /api/commits/:id/reanalyze`          | Re-run AI analysis for a commit                          |
-| `PATCH /api/next-steps/:id`                | Decide a next step: `approved` / `edited` / `rejected`   |
-| `POST /api/next-steps/:id/create-issue`    | File an approved/edited next step as a GitHub issue      |
+| Method & Path | Purpose |
+| --- | --- |
+| `GET /api/config` | Current `{ repo, branch }` from settings |
+| `GET /api/settings` | Current settings with secrets masked |
+| `PUT /api/settings` | Update settings (`__unchanged__` preserves stored secrets) |
+| `POST /api/settings/test-connection` | Lightweight LLM connectivity check with unsaved creds |
+| `POST /api/settings/test-github` | Verify target repository reachability |
+| `GET /api/commits` | List analyzed commits (newest first) |
+| `POST /api/commits/pull-latest` | Pull latest commit and run LLM diff analysis |
+| `GET /api/commits/:id` | Single commit with health score, assessment, and next steps |
+| `POST /api/commits/:id/reanalyze` | Re-run LLM review for a commit |
+| `PATCH /api/next-steps/:id` | Mark proposal as `approved`, `edited`, or `rejected` |
+| `POST /api/next-steps/:id/create-issue` | File an approved/edited proposal as a GitHub issue |
 
-A next step must be `approved` or `edited` before an issue can be created;
-`pending` / `rejected` steps are rejected by the create-issue route. Created
-issues carry a footer noting they were AI-proposed and human-reviewed via
-ReviewLoop, and are labeled by category (`fix`/`risk` → `bug`,
-`feature`/`refactor` → `enhancement`).
-
-## Deploying in a Perplexity sandbox
-
-The frontend talks to the backend through a port-proxy token in
-`client/src/lib/queryClient.ts`:
-
-```ts
-const API_BASE = "__PORT_5001__".startsWith("__") ? "" : "__PORT_5001__";
-```
-
-`deploy_website` replaces `__PORT_N__` with the proxy path for port `N` at deploy
-time. **The token's port must match the port the backend actually listens on.**
-
-- Running ReviewLoop **alone** in a fresh sandbox: use port **5000**, and set the
-  token back to `__PORT_5000__`.
-- Running **alongside Forge** (which uses 5000): keep this on port **5001** (token
-  `__PORT_5001__`) so the two backends don't collide. Start the server with
-  `PORT=5001`.
-
-After any change to the token or backend port, rebuild (`npm run build`), restart
-the server on the matching port, and redeploy the `dist/public` directory.
+Issues can only be filed after a proposal is explicitly `approved` or `edited` (`pending` and `rejected` items are blocked by the route). Filed issues are labeled automatically by category (`fix`/`risk` -> `bug`, `feature`/`refactor` -> `enhancement`).
 
 ## License
 
-Private project. Not for redistribution.
+MIT — see [LICENSE](LICENSE).

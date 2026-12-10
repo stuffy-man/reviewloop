@@ -1,6 +1,6 @@
 import { QueryClient, QueryFunction } from "@tanstack/react-query";
 
-const API_BASE = "__PORT_5001__".startsWith("__") ? "" : "__PORT_5001__";
+const API_BASE = import.meta.env.VITE_API_BASE ?? "";
 
 async function throwIfResNotOk(res: Response) {
   if (!res.ok) {

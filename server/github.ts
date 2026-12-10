@@ -4,7 +4,7 @@ import { getSettings } from "./settings-store";
 
 // Legacy env-var exports kept for any older import sites; new code should read
 // repo/branch from getSettings() instead. These reflect env-only defaults.
-export const REPO = process.env.FORGE_REPO || "stuffy-man/forge";
+export const REPO = process.env.FORGE_REPO || "owner/repo";
 export const BRANCH = process.env.FORGE_BRANCH || "master";
 
 // Resolve effective repo/branch/token. Settings win over env; if no per-settings

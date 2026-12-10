@@ -12,7 +12,7 @@ sqlite.exec(`
   CREATE TABLE IF NOT EXISTS commits (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     sha TEXT NOT NULL UNIQUE,
-    repo TEXT NOT NULL DEFAULT 'stuffy-man/forge',
+    repo TEXT NOT NULL DEFAULT 'owner/repo',
     branch TEXT NOT NULL DEFAULT 'master',
     message TEXT NOT NULL,
     author TEXT NOT NULL DEFAULT 'Stuffy',

@@ -31,7 +31,7 @@ function envDefaults(): Partial<Settings> {
     llmProvider: provider,
     llmApiKey: envApiKey || "",
     llmModel: reviewModel || (provider === "anthropic" ? "claude-sonnet-4-5" : "gpt-4.1-mini"),
-    forgeRepo: process.env.FORGE_REPO || "stuffy-man/forge",
+    forgeRepo: process.env.FORGE_REPO || "owner/repo",
     forgeBranch: process.env.FORGE_BRANCH || "master",
     githubToken: process.env.GH_TOKEN || "",
   };
